@@ -1,3 +1,5 @@
+pub mod generate;
+
 pub trait Model {
     fn forward(&mut self, id: u32, position: usize) -> Vec<f32>;
 }
