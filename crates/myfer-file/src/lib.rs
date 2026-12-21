@@ -14,6 +14,14 @@ pub enum Value {
 }
 
 #[derive(Debug)]
+pub struct GgufFile {
+    pub version: u32,
+    pub metadata: Vec<(String, Value)>,
+    pub tensors: Vec<TensorInfo>,
+    pub data_start: u64,
+}
+
+#[derive(Debug)]
 pub struct TensorInfo {
     pub name: String,
     pub dims: Vec<u64>,
@@ -59,11 +67,11 @@ impl TensorInfo {
     }
 }
 
-pub fn read_model_file_header(path: &str) -> std::io::Result<()> {
+pub fn read_model_file_header(path: &str) -> std::io::Result<GgufFile> {
     let mut file = File::open(path)?;
     let mut buf = [0u8; 24];
     read_bytes(&mut file, &mut buf, "header")?;
-    println!("{:02x?}", buf);
+    //println!("{:02x?}", buf);
     if &buf[0..4] != b"GGUF" {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -90,24 +98,19 @@ pub fn read_model_file_header(path: &str) -> std::io::Result<()> {
     );
 
     let mut tensor_stack: Vec<TensorInfo> = Vec::new();
+    let mut metadata: Vec<(String, Value)> = Vec::new();
 
     for _ in 0..metadata_count {
         let key = read_string(&mut file)?;
         let val_type = read_u32(&mut file)?;
         let value = read_value(&mut file, val_type)?;
-        match &value {
-            Value::Array(items) => println!("{} | type {} | {} items", key, val_type, items.len()),
-            other => println!("{} | type {} | {:?}", key, val_type, other),
-        }
+        metadata.push((key, value));
     }
-    println!("metadata ends at {}", file.stream_position()?);
+    //println!("metadata ends at {}", file.stream_position()?);
 
-    for i in 0..tensors_count {
+    for _ in 0..tensors_count {
         let tensor = TensorInfo::read_tensor_file(&mut file)?;
-        let size = tensor.byte_size()?;
         tensor_stack.push(tensor);
-
-        println!("Tensor {} Size : {}", i, size);
     }
     let data_start = align_up(file.stream_position()?, 32);
     let mut expected = 0;
@@ -125,7 +128,7 @@ pub fn read_model_file_header(path: &str) -> std::io::Result<()> {
     }
     let computed_model_size = data_start + expected;
     let model_file_size = file.metadata()?.len();
-    println!("Data Start + Expected = {}", computed_model_size);
+    //println!("Data Start + Expected = {}", computed_model_size);
     if model_file_size != computed_model_size {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
@@ -135,7 +138,12 @@ pub fn read_model_file_header(path: &str) -> std::io::Result<()> {
             ),
         ));
     }
-    Ok(())
+    Ok(GgufFile {
+        version: vers,
+        metadata,
+        tensors: tensor_stack,
+        data_start,
+    })
 }
 
 pub fn align_up(position: u64, alignment: u64) -> u64 {
@@ -248,8 +256,13 @@ mod tests {
     use super::*;
     #[test]
     fn print_header() {
-        read_model_file_header("/Users/asmitsingh/.cache/myfer/qwen2.5-0.5b-instruct-q4_k_m.gguf")
-            .unwrap();
+        let gguf = read_model_file_header(
+            "/Users/asmitsingh/.cache/myfer/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+        )
+        .unwrap();
+        assert_eq!(gguf.tensors.len(), 291);
+        assert_eq!(gguf.metadata.len(), 26);
+        assert_eq!(gguf.data_start, 5947744);
     }
 
     #[test]
