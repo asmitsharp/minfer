@@ -13,6 +13,34 @@ pub enum Value {
     Array(Vec<Value>),
 }
 
+#[derive(Debug)]
+pub struct TensorInfo {
+    pub name: String,
+    pub dims: Vec<u64>,
+    pub tensor_type: u32,
+    pub offset: u64,
+}
+
+impl TensorInfo {
+    pub fn read_tensor_file(file: &mut File) -> io::Result<TensorInfo> {
+        let name = read_string(file)?;
+        let count = read_u32(file)?;
+        let mut dims: Vec<u64> = Vec::new();
+        for _ in 0..count {
+            dims.push(read_u64(file)?);
+        }
+        let tensor_type = read_u32(file)?;
+        let offset = read_u64(file)?;
+
+        Ok(TensorInfo {
+            name,
+            dims,
+            tensor_type,
+            offset,
+        })
+    }
+}
+
 pub fn read_model_file_header(path: &str) -> std::io::Result<()> {
     let mut file = File::open(path)?;
     let mut buf = [0u8; 24];
@@ -42,6 +70,11 @@ pub fn read_model_file_header(path: &str) -> std::io::Result<()> {
         }
     }
     println!("metadata ends at {}", file.stream_position()?);
+
+    for _ in 0..tensors_count {
+        let tensor = TensorInfo::read_tensor_file(&mut file)?;
+        println!("Tensor : {:?}", tensor);
+    }
     Ok(())
 }
 
