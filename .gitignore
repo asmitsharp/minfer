@@ -1,3 +1,5 @@
 target/
 .omc
 .vscode
+CLAUDE.md
+.claude/
