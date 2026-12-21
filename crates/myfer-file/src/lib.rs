@@ -39,6 +39,24 @@ impl TensorInfo {
             offset,
         })
     }
+
+    pub fn byte_size(&self) -> io::Result<u64> {
+        let num_weights: u64 = self.dims.iter().product();
+        let (weights_per_block, bytes_per_block) = match self.tensor_type {
+            0 => (1, 4),      // F32
+            6 => (32, 22),    // Q5_0
+            8 => (32, 34),    // Q8_0
+            12 => (256, 144), // Q4_K
+            14 => (256, 210), // Q6_K
+            other => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("Unsupported tensor type: {other}"),
+                ));
+            }
+        };
+        Ok((num_weights / weights_per_block) * bytes_per_block)
+    }
 }
 
 pub fn read_model_file_header(path: &str) -> std::io::Result<()> {
@@ -60,6 +78,8 @@ pub fn read_model_file_header(path: &str) -> std::io::Result<()> {
         vers, tensors_count, metadata_count
     );
 
+    let mut tensor_stack: Vec<TensorInfo> = Vec::new();
+
     for _ in 0..metadata_count {
         let key = read_string(&mut file)?;
         let val_type = read_u32(&mut file)?;
@@ -71,11 +91,44 @@ pub fn read_model_file_header(path: &str) -> std::io::Result<()> {
     }
     println!("metadata ends at {}", file.stream_position()?);
 
-    for _ in 0..tensors_count {
+    for i in 0..tensors_count {
         let tensor = TensorInfo::read_tensor_file(&mut file)?;
-        println!("Tensor : {:?}", tensor);
+        let size = tensor.byte_size()?;
+        tensor_stack.push(tensor);
+
+        println!("Tensor {} Size : {}", i, size);
+    }
+    let data_start = align_up(file.stream_position()?, 32);
+    let mut expected = 0;
+    for tensor in &tensor_stack {
+        if tensor.offset != expected {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "Tensor '{}' offset mismatch: expected {}, got {}",
+                    tensor.name, expected, tensor.offset
+                ),
+            ));
+        }
+        expected = expected + tensor.byte_size()?;
+    }
+    let computed_model_size = data_start + expected;
+    let model_file_size = file.metadata()?.len();
+    println!("Data Start + Expected = {}", computed_model_size);
+    if model_file_size != computed_model_size {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "Model Size : '{}' differs from the computed size : {}",
+                model_file_size, computed_model_size
+            ),
+        ));
     }
     Ok(())
+}
+
+pub fn align_up(position: u64, alignment: u64) -> u64 {
+    position.next_multiple_of(alignment)
 }
 
 pub fn read_string(file: &mut File) -> io::Result<String> {
@@ -174,5 +227,12 @@ mod tests {
         let result = read_model_file_header("Cargo.toml").unwrap_err();
         assert_eq!(result.kind(), ErrorKind::InvalidData);
         assert_eq!(result.to_string(), "Not valid format GGUF file");
+    }
+
+    #[test]
+    fn truncated_model() {
+        let result =
+            read_model_file_header("/Users/asmitsingh/.cache/myfer/truncated.gguf").unwrap_err();
+        assert_eq!(result.kind(), ErrorKind::InvalidData)
     }
 }
