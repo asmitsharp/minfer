@@ -71,6 +71,61 @@ Expectation to check: for a model this small, the real engine may fall well shor
 sampler over 151,936 logits, the KV cache) are no longer tiny next to 8.5 ms of
 weight reading, so the bandwidth ceiling errs on the optimistic side.
 
+## Chapter 2
+
+### The file, as my reader sees it
+
+`qwen2.5-0.5b-instruct-q4_k_m.gguf`, read with `cargo run --bin gguf-dump -- <file>`:
+
+| Fact | Value |
+|---|---|
+| File size | 491,400,032 bytes |
+| GGUF version | 3 |
+| Metadata entries | 26, ending at byte 5,931,189 |
+| Tensors | 291, table ending at byte 5,947,741 |
+| Data starts at | 5,947,744 (table end rounded up to a multiple of 32) |
+
+Where the weight bytes go:
+
+| Type | Tensors | Bytes | Share |
+|---|---|---|---|
+| Q5_0 | 133 | 266,742,784 | 54.9% |
+| Q8_0 | 13 | 146,105,344 | 30.1% |
+| Q6_K | 12 | 42,900,480 | 8.8% |
+| Q4_K | 12 | 29,417,472 | 6.1% |
+| F32 | 121 | 286,208 | 0.1% |
+
+The name says Q4_K_M, but only 6% of the bytes are Q4_K. Trust the tensor table, not the name.
+
+Checks: tensors have no gaps and end exactly at the end of the file. All 291 match Python's
+`gguf` package on name, dims, type and byte range (metadata values were not compared).
+
+### Metadata keys the engine must refuse to load without
+
+The rule: if a missing key would force the engine to guess, stop and name the key. A wrong
+guess can still run and produce nonsense.
+
+| Key | Why it is needed |
+|---|---|
+| `general.architecture` | Says which model to build, and gives the prefix (`qwen2.`) of the keys below |
+| `qwen2.block_count` | How many layers to build |
+| `qwen2.embedding_length` | Width of every activation |
+| `qwen2.attention.head_count` | How the width is split into heads |
+| `qwen2.attention.head_count_kv` | Size of K, V and the KV cache (2 here, not 14) |
+| `qwen2.feed_forward_length` | Hidden width of the feed-forward part |
+| `qwen2.rope.freq_base` | Position rotation; a wrong value gives worse output, not a crash |
+| `qwen2.attention.layer_norm_rms_epsilon` | Used in every normalization |
+| `tokenizer.ggml.model`, `tokenizer.ggml.pre` | Which tokenizer rules to use |
+| `tokenizer.ggml.tokens` | Turns ids into text and text into ids |
+| `tokenizer.ggml.merges` | How text is joined into tokens |
+| `tokenizer.ggml.eos_token_id` | When generation stops |
+
+Not required: `general.name` and other labels, and `general.alignment` (defaults to 32).
+`tokenizer.chat_template` is needed for chat, but not for plain text completion.
+
+Known gaps in the reader: `general.alignment` is ignored (32 is always used), and huge
+dimensions in a damaged file could overflow in `byte_size`.
+
 ## Measurements
 | Date | What | Command | Result | Machine state |
 |---|---|---|---|---|
