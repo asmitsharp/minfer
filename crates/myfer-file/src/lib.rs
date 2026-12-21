@@ -62,7 +62,7 @@ impl TensorInfo {
 pub fn read_model_file_header(path: &str) -> std::io::Result<()> {
     let mut file = File::open(path)?;
     let mut buf = [0u8; 24];
-    file.read_exact(&mut buf)?;
+    read_bytes(&mut file, &mut buf, "header")?;
     println!("{:02x?}", buf);
     if &buf[0..4] != b"GGUF" {
         return Err(std::io::Error::new(
@@ -73,6 +73,17 @@ pub fn read_model_file_header(path: &str) -> std::io::Result<()> {
     let vers = u32::from_le_bytes(buf[4..8].try_into().unwrap());
     let tensors_count = u64::from_le_bytes(buf[8..16].try_into().unwrap());
     let metadata_count = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+
+    if vers != 3 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "Model Version : '{}' is not the expected version : {}",
+                vers, 3
+            ),
+        ));
+    }
+
     println!(
         "Version : {}  Tensor Count: {}, Metadata Count: {}",
         vers, tensors_count, metadata_count
@@ -131,46 +142,65 @@ pub fn align_up(position: u64, alignment: u64) -> u64 {
     position.next_multiple_of(alignment)
 }
 
+/// Fills `buf` from the file. If it can't, the error says what was being read and where.
+fn read_bytes(file: &mut File, buf: &mut [u8], what: &str) -> io::Result<()> {
+    let position = file.stream_position()?;
+    file.read_exact(buf).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("Failed to read {what} at offset {position}: {e}"),
+        )
+    })
+}
+
 pub fn read_string(file: &mut File) -> io::Result<String> {
     let mut buf_len = [0u8; 8];
-    file.read_exact(&mut buf_len)?;
+    read_bytes(file, &mut buf_len, "string length")?;
     let len = u64::from_le_bytes(buf_len);
+
+    // Check the length before allocating: a damaged file can claim any number.
+    let position = file.stream_position()?;
+    let remaining = file.metadata()?.len().saturating_sub(position);
+    if len > remaining {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("string at byte {position} claims {len} bytes, but only {remaining} are left"),
+        ));
+    }
+
     let mut buf_key = vec![0u8; len as usize];
-    file.read_exact(&mut buf_key)?;
+    read_bytes(file, &mut buf_key, "string text")?;
     String::from_utf8(buf_key).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))
 }
 
 pub fn read_u32(file: &mut File) -> io::Result<u32> {
-    let mut buf_len = [0u8; 4];
-    file.read_exact(&mut buf_len)?;
-    let value_type = u32::from_le_bytes(buf_len);
-    Ok(value_type)
+    let mut buf = [0u8; 4];
+    read_bytes(file, &mut buf, "u32")?;
+    Ok(u32::from_le_bytes(buf))
 }
 
 pub fn read_f32(file: &mut File) -> io::Result<f32> {
-    let mut buf_len = [0u8; 4];
-    file.read_exact(&mut buf_len)?;
-    let value_type = f32::from_le_bytes(buf_len);
-    Ok(value_type)
+    let mut buf = [0u8; 4];
+    read_bytes(file, &mut buf, "f32")?;
+    Ok(f32::from_le_bytes(buf))
 }
 
 pub fn read_i32(file: &mut File) -> io::Result<i32> {
     let mut buf = [0u8; 4];
-    file.read_exact(&mut buf)?;
+    read_bytes(file, &mut buf, "i32")?;
     Ok(i32::from_le_bytes(buf))
 }
 
 pub fn read_bool(file: &mut File) -> io::Result<bool> {
     let mut buf = [0u8; 1];
-    file.read_exact(&mut buf)?;
+    read_bytes(file, &mut buf, "bool")?;
     Ok(buf[0] != 0)
 }
 
 pub fn read_u64(file: &mut File) -> io::Result<u64> {
-    let mut buf_len = [0u8; 8];
-    file.read_exact(&mut buf_len)?;
-    let value_type = u64::from_le_bytes(buf_len);
-    Ok(value_type)
+    let mut buf = [0u8; 8];
+    read_bytes(file, &mut buf, "u64")?;
+    Ok(u64::from_le_bytes(buf))
 }
 
 pub fn read_value(file: &mut File, val_type: u32) -> io::Result<Value> {
@@ -234,5 +264,48 @@ mod tests {
         let result =
             read_model_file_header("/Users/asmitsingh/.cache/myfer/truncated.gguf").unwrap_err();
         assert_eq!(result.kind(), ErrorKind::InvalidData)
+    }
+
+    /// Builds a 24-byte GGUF header with no tensors.
+    fn fake_header(version: u32, metadata_count: u64) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        bytes.extend_from_slice(&version.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // tensor count
+        bytes.extend_from_slice(&metadata_count.to_le_bytes());
+        bytes
+    }
+
+    /// Saves the bytes as a temporary file, reads it, and returns the error.
+    fn read_fake_file(name: &str, bytes: &[u8]) -> io::Error {
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        read_model_file_header(path.to_str().unwrap()).unwrap_err()
+    }
+
+    #[test]
+    fn refuses_wrong_version() {
+        let bytes = fake_header(4, 0);
+        let err = read_fake_file("myfer_bad_version.gguf", &bytes);
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(err.to_string().contains("'4'"));
+    }
+
+    #[test]
+    fn refuses_huge_string_length() {
+        let mut bytes = fake_header(3, 1);
+        bytes.extend_from_slice(&u64::MAX.to_le_bytes()); // length of the first key
+        let err = read_fake_file("myfer_huge_string.gguf", &bytes);
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(err.to_string().contains("at byte 32"));
+    }
+
+    #[test]
+    fn names_the_field_when_file_ends_early() {
+        let mut bytes = fake_header(3, 1);
+        bytes.extend_from_slice(&[0u8; 4]); // half of the first key's length
+        let err = read_fake_file("myfer_ends_early.gguf", &bytes);
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+        assert!(err.to_string().contains("string length at offset 24"));
     }
 }
