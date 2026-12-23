@@ -3,17 +3,6 @@ use std::process::exit;
 
 const MAX_TEXT: usize = 80;
 
-fn type_name(tensor_type: u32) -> &'static str {
-    match tensor_type {
-        0 => "F32",
-        6 => "Q5_0",
-        8 => "Q8_0",
-        12 => "Q4_K",
-        14 => "Q6_K",
-        _ => "unknown",
-    }
-}
-
 fn main() {
     let Some(path) = std::env::args().nth(1) else {
         eprintln!("usage: gguf-dump <file.gguf>");
@@ -55,10 +44,8 @@ fn main() {
         let start = gguf.data_start + tensor.offset;
         let end = start + size;
         println!(
-            "{} {:?} {} {start}..{end}",
-            tensor.name,
-            tensor.dims,
-            type_name(tensor.tensor_type)
+            "{} {:?} {:?} {start}..{end}",
+            tensor.name, tensor.dims, tensor.tensor_type,
         );
     }
 }

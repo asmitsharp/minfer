@@ -126,6 +126,39 @@ Not required: `general.name` and other labels, and `general.alignment` (defaults
 Known gaps in the reader: `general.alignment` is ignored (32 is always used), and huge
 dimensions in a damaged file could overflow in `byte_size`.
 
+## Chapter 3: tensors, strides and bytes
+
+A `Tensor` is bytes (borrowed or owned), a shape, strides in bytes, and a dtype. It never
+decodes the weights.
+
+**Alignment rule:** tensor starts are aligned to 32 bytes so SIMD can load them cleanly. Rows are
+not: they are packed back to back and just follow the dtype's block size (a 616-byte row is not a
+multiple of 32). `align_up` in `read_model_file_header` rounds `data_start` up to 32. Each tensor's
+own offset is not checked against 32, but all 291 in this file are aligned.
+
+**Block rule:** a quantized view must start on an exact multiple of the target dtype's block size
+(22 bytes for Q5_0, 144 for Q4_K). Cutting into a block gives wrong numbers without crashing.
+`Tensor::reinterpret` refuses it with `ViewError::UnalignedBlock`. This catches bad positions, not
+a wrong dtype: Q5_0 bytes read as Q4_K at an aligned offset are still garbage.
+
+**Row geometry of `token_embd.weight`** (Q5_0, `[896, 151936]`):
+
+| Fact | Value |
+|---|---|
+| Blocks per row | 896 / 32 = 28 |
+| Bytes per row | 28 x 22 = 616 |
+| Total from my code | 616 x 151,936 = 93,592,576 bytes |
+| Space in the file | 93,592,576 bytes |
+
+The same check passes for all 291 tensors, measured from the gaps between offsets in the file.
+
+**Why bytes and not `f32`:** 630,167,424 weights x 4 bytes = 2,520,669,696 bytes (2.52 GB), about
+5 times the 0.49 GB file. Keeping raw bytes holds the weights in their compact form until a row
+needs decoding.
+
+**Known gap in the reader:** it expects each tensor to start exactly where the previous one ends.
+A valid GGUF file can have padding between tensors, and the reader would wrongly refuse it.
+
 ## Measurements
 | Date | What | Command | Result | Machine state |
 |---|---|---|---|---|

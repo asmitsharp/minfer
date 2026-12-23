@@ -1,7 +1,60 @@
 use std::{
     fs::File,
-    io::{self, ErrorKind, Read, Seek},
+    io::{self, ErrorKind, Read, Seek, SeekFrom},
 };
+
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum DType {
+    F32 = 0,
+    Q5_0 = 6,
+    Q8_0 = 8,
+    Q4_K = 12,
+    Q6_K = 14,
+}
+
+impl DType {
+    pub fn block_info(&self) -> (u64, u64) {
+        match self {
+            DType::F32 => (1, 4),
+            DType::Q5_0 => (32, 22),
+            DType::Q8_0 => (32, 34),
+            DType::Q4_K => (256, 144),
+            DType::Q6_K => (256, 210),
+        }
+    }
+
+    /// Bytes in one row of `weights` weights. A row must be made of whole blocks.
+    pub fn row_bytes(&self, weights: u64) -> io::Result<u64> {
+        let (weights_per_block, bytes_per_block) = self.block_info();
+        if weights % weights_per_block != 0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("a row of {weights} weights is not a multiple of the {self:?} block size {weights_per_block}"),
+            ));
+        }
+        Ok(weights / weights_per_block * bytes_per_block)
+    }
+}
+
+impl TryFrom<u32> for DType {
+    type Error = io::Error;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(DType::F32),
+            6 => Ok(DType::Q5_0),
+            8 => Ok(DType::Q8_0),
+            12 => Ok(DType::Q4_K),
+            14 => Ok(DType::Q6_K),
+            other => Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("Unsupported tensor type: {other}"),
+            )),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum Value {
@@ -25,7 +78,7 @@ pub struct GgufFile {
 pub struct TensorInfo {
     pub name: String,
     pub dims: Vec<u64>,
-    pub tensor_type: u32,
+    pub tensor_type: DType,
     pub offset: u64,
 }
 
@@ -37,7 +90,8 @@ impl TensorInfo {
         for _ in 0..count {
             dims.push(read_u64(file)?);
         }
-        let tensor_type = read_u32(file)?;
+        let raw_type = read_u32(file)?;
+        let tensor_type = DType::try_from(raw_type)?;
         let offset = read_u64(file)?;
 
         Ok(TensorInfo {
@@ -49,21 +103,14 @@ impl TensorInfo {
     }
 
     pub fn byte_size(&self) -> io::Result<u64> {
-        let num_weights: u64 = self.dims.iter().product();
-        let (weights_per_block, bytes_per_block) = match self.tensor_type {
-            0 => (1, 4),      // F32
-            6 => (32, 22),    // Q5_0
-            8 => (32, 34),    // Q8_0
-            12 => (256, 144), // Q4_K
-            14 => (256, 210), // Q6_K
-            other => {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    format!("Unsupported tensor type: {other}"),
-                ));
-            }
+        let Some(row_length) = self.dims.first() else {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("tensor '{}' has no dimensions", self.name),
+            ));
         };
-        Ok((num_weights / weights_per_block) * bytes_per_block)
+        let rows: u64 = self.dims[1..].iter().product();
+        Ok(self.tensor_type.row_bytes(*row_length)? * rows)
     }
 }
 
@@ -249,6 +296,17 @@ pub fn read_value(file: &mut File, val_type: u32) -> io::Result<Value> {
     }
 }
 
+pub fn read_tensor_bytes(path: &str, gguf: &GgufFile, tensor: &TensorInfo) -> io::Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    let start = gguf.data_start + tensor.offset;
+    file.seek(SeekFrom::Start(start))?;
+
+    let size = tensor.byte_size()? as usize;
+    let mut bytes_buffer: Vec<u8> = vec![0u8; size];
+    read_bytes(&mut file, &mut bytes_buffer, &tensor.name)?;
+
+    Ok(bytes_buffer)
+}
 #[cfg(test)]
 mod tests {
     use std::io::ErrorKind;
@@ -320,5 +378,11 @@ mod tests {
         let err = read_fake_file("myfer_ends_early.gguf", &bytes);
         assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
         assert!(err.to_string().contains("string length at offset 24"));
+    }
+
+    #[test]
+    fn dtype_error_check() {
+        let err = DType::try_from(99).unwrap_err();
+        assert!(err.to_string().contains("99"))
     }
 }
