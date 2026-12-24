@@ -3,3 +3,4 @@ target/
 .vscode
 CLAUDE.md
 .claude/
+%F{blue}%c%f
