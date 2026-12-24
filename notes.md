@@ -159,6 +159,83 @@ needs decoding.
 **Known gap in the reader:** it expects each tensor to start exactly where the previous one ends.
 A valid GGUF file can have padding between tensors, and the reader would wrongly refuse it.
 
+## Chapter 4: quantized blocks
+
+Quantizing means dividing a weight by a scale and storing the rounded whole number. Decoding
+multiplies it back. A block is 32 weights that share one scale (an f16).
+
+### The five block layouts
+
+| Format | Bytes per block | Bits per weight | Layout | Decode |
+|---|---|---|---|---|
+| Q4_0 | 18 | 4.5 | scale, 16 nibble bytes | `scale * (n - 8)` |
+| Q4_1 | 20 | 5.0 | scale, min, 16 nibble bytes | `scale * n + min` |
+| Q5_0 | 22 | 5.5 | scale, 4 bytes of fifth bits, 16 nibble bytes | `scale * (n - 16)` |
+| Q5_1 | 24 | 6.0 | scale, min, 4 bytes of fifth bits, 16 nibble bytes | `scale * n + min` |
+| Q8_0 | 34 | 8.5 | scale, 32 signed bytes | `scale * n` |
+
+Bits per weight = bytes x 8 / 32. The scale alone costs 16 / 32 = 0.5 bit per weight.
+
+Easy to get wrong, and none of these crash:
+- The low nibble of byte `i` is weight `i`; the high nibble is weight `i + 16`, not `i + 1`.
+- In Q5, weight `i + 16` uses fifth bit `i + 16`.
+- A format has a bias or a minimum, never both.
+- Q8_0 bytes are signed (`i8`): `0xFF` is -1.
+- The scale can be negative. That is normal.
+
+### Size of this model in each format
+
+Arithmetic only: 630,167,424 weights x bits / 8, as if every tensor used the same format.
+
+| f32 | f16 | Q8_0 | Q5_1 | Q5_0 | Q4_1 | Q4_0 |
+|---|---|---|---|---|---|---|
+| 2.52 GB | 1.26 GB | 0.67 GB | 0.47 GB | 0.43 GB | 0.39 GB | 0.35 GB |
+
+The real file is 0.49 GB because it mixes formats (see Chapter 2).
+
+### Are the decoders right?
+
+`scripts/check-dequant.py` compares them with Python's `gguf` 0.19.0: all bit-exact, on 1,000
+random blocks per format, plus 1,000 real blocks each for Q5_0 (`token_embd.weight`) and Q8_0
+(`output.weight`). `f16_to_f32` matched Python on all 65,536 inputs.
+
+What this can't prove: if both decoders misread the format the same way, they still agree. Q4_0,
+Q4_1 and Q5_1 are not in this file, so they were only checked on random blocks.
+
+### Error per weight
+
+`scripts/quant-error.py`, 896,000 weights from `output.weight`. Relative RMS error is the typical
+error divided by the typical weight.
+
+| Format | Mine | Book | Mine vs Q4_0 |
+|---|---|---|---|
+| Q4_0 | 8.86% | 7.98% | 1.00x |
+| Q4_1 | 7.95% | 6.94% | 0.90x |
+| Q5_0 | 4.41% | 4.15% | 0.50x |
+| Q5_1 | 3.85% | 3.40% | 0.43x |
+| Q8_0 | not measured | 0.51% | |
+
+One more bit halves the error. My "originals" are decoded Q8_0 weights, because the file has no
+unrounded ones. That is why Q8_0 is not measured.
+
+**Outliers:** the biggest weight in a block sets the scale for all 32. In the first 4,096 blocks of
+`token_embd.weight`, the worst (#2477) has one weight of 0.127 while the others average 0.011. Its
+step is 0.0079, or 0.74 of that average, against 0.19 in the median block. So its small weights
+land on only a few levels.
+
+**Dot products:** the book says 8% per weight shrinks to 0.125% over 4,096 terms. That holds only
+when the terms have the same sign (0.16% in a simulation). With random signs the true sum
+cancels too, and the relative error stayed at about 8%.
+
+### Formats the engine will use
+
+- **Weights: as stored in the file** (mostly Q5_0 here). Decode speed is limited by reading weights
+  from memory, so fewer bytes matter most.
+- **Activations: Q8_0.** They are few, so size matters less, and 8-bit integers are cheap to
+  multiply. This is Chapter 6.
+
+These decoders are the slow, trusted version. Faster kernels get tested against them.
+
 ## Measurements
 | Date | What | Command | Result | Machine state |
 |---|---|---|---|---|
